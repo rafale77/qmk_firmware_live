@@ -23,6 +23,10 @@
 
 extern USB_Descriptor_Configuration_t PROGMEM            ConfigurationDescriptor[];
 extern const USB_Descriptor_HIDReport_Datatype_t PROGMEM SharedReport[];
+#if defined(SHARED_EP_ENABLE) && defined(JOYSTICK_ENABLE) && defined(XINPUT_ENABLE)
+extern uint8_t              SharedReportXInputBuffer[];
+extern const uint16_t       SharedReportSize;
+#endif
 
 bool get_joy_stick_report_descriptor_info(uint16_t *pos_begin, uint16_t *pos_end) {
     uint16_t share_report_len             = ConfigurationDescriptor->Shared_HID.HIDReportLength;
@@ -113,18 +117,23 @@ void get_usb_descriptor_kb(const uint16_t wValue, const uint16_t wIndex, const u
                     uint16_t len       = ConfigurationDescriptor->Shared_HID.HIDReportLength;
 
                     if (game_controller_xinput_enabled()) {
-                        static uint8_t *input_mode_rpt_desc = NULL;
-                        if (input_mode_rpt_desc == NULL) {
-                            input_mode_rpt_desc = (uint8_t *)malloc(original_hid_rpt_len);
+                        static bool input_mode_rpt_desc_ready = false;
+                        if (!input_mode_rpt_desc_ready) {
+                            if (original_hid_rpt_len > SharedReportSize) {
+                                *DescriptorAddress = NULL;
+                                *size              = 0;
+                                break;
+                            }
 
-                            memcpy(input_mode_rpt_desc, &SharedReport, original_hid_rpt_len);
+                            memcpy(SharedReportXInputBuffer, &SharedReport, original_hid_rpt_len);
 
                             if (pos_begin < original_hid_rpt_len - 4 && pos_end < original_hid_rpt_len - 2) {
-                                // Move xinput descriptor
-                                memcpy(input_mode_rpt_desc + pos_begin, input_mode_rpt_desc + pos_end, original_hid_rpt_len - pos_end);
+                                // The source and destination overlap; memmove is required here.
+                                memmove(SharedReportXInputBuffer + pos_begin, SharedReportXInputBuffer + pos_end, original_hid_rpt_len - pos_end);
                             }
+                            input_mode_rpt_desc_ready = true;
                         }
-                        *DescriptorAddress = input_mode_rpt_desc;
+                        *DescriptorAddress = SharedReportXInputBuffer;
                         *size              = len;
                     }
                     break;

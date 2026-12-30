@@ -50,7 +50,7 @@ static void zone_effect_breathe(led_zone_t *zone) {
         return;
     }
     uint8_t spd    = (*zone->speed + 1) * 10;
-    uint8_t breath = Led_Wave_Pwm_Tab[(zone->_step * spd / 10) % 128];
+    uint8_t breath = led_wave_pwm((zone->_step * spd / 10) % 128);
     uint8_t scaled = (breath * (*zone->brightness)) / 255;
     HSV     hsv    = {*zone->hue, *zone->saturation, scaled};
     RGB     rgb    = hsv_to_rgb(hsv);
@@ -63,7 +63,7 @@ static void zone_effect_breathe_rgb(led_zone_t *zone) {
         return;
     }
     uint8_t spd    = (*zone->speed + 1) * 10;
-    uint8_t breath = Led_Wave_Pwm_Tab[(zone->_step * spd / 10) % 128];
+    uint8_t breath = led_wave_pwm((zone->_step * spd / 10) % 128);
     uint8_t scaled = (breath * (*zone->brightness)) / 255;
     uint8_t hue    = (zone->_step * spd / 5) % 256;
     HSV     hsv    = {hue, *zone->saturation, scaled};
@@ -91,7 +91,7 @@ static void zone_effect_wave(led_zone_t *zone) {
     uint8_t spd = (*zone->speed + 1) * 10;
     for (uint8_t i = 0; i < zone->led_count; i++) {
         uint8_t off    = (zone->_step * spd / 10 + i * 25) % 128;
-        uint8_t scaled = (Led_Wave_Pwm_Tab[off] * (*zone->brightness)) / 255;
+        uint8_t scaled = (led_wave_pwm(off) * (*zone->brightness)) / 255;
         HSV     hsv    = {*zone->hue, *zone->saturation, scaled};
         RGB     rgb    = hsv_to_rgb(hsv);
         rgb_matrix_driver_set_color(zone->led_start + i, rgb.r, rgb.g, rgb.b);
@@ -106,7 +106,7 @@ static void zone_effect_wave_rgb(led_zone_t *zone) {
     uint8_t spd = (*zone->speed + 1) * 10;
     for (uint8_t i = 0; i < zone->led_count; i++) {
         uint8_t off    = (zone->_step * spd / 10 + i * 25) % 128;
-        uint8_t scaled = (Led_Wave_Pwm_Tab[off] * (*zone->brightness)) / 255;
+        uint8_t scaled = (led_wave_pwm(off) * (*zone->brightness)) / 255;
         uint8_t hue    = (zone->_step * spd / 10 + i * 50) % 256;
         HSV     hsv    = {hue, *zone->saturation, scaled};
         RGB     rgb    = hsv_to_rgb(hsv);

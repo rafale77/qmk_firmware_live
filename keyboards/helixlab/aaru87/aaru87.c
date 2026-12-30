@@ -32,18 +32,29 @@ static inline uint8_t trim_scale(uint8_t value, uint8_t gain) {
     return (uint8_t)(((uint16_t)value * gain) >> 8);
 }
 
-void is31fl3733_trim_color(int index, uint8_t *r, uint8_t *g, uint8_t *b);
+// Combined global × per-LED gains, built once on the first LED set (the driver calls
+// is31fl3733_trim_color for every LED it writes, so this is the hot path: one plain
+// array read and one multiply per channel instead of three pgm_read_byte and up to
+// two multiplies). The combined gain differs from applying the two stages in turn
+// by at most 1 LSB, which is invisible in the white balance.
+static uint8_t combined_trim[ARRAY_SIZE(led_trim)][3];
+static bool    combined_trim_ready;
+
+static void build_combined_trim(void) {
+    for (uint8_t i = 0; i < ARRAY_SIZE(led_trim); i++) {
+        combined_trim[i][0] = (uint8_t)(((uint16_t)AARU87_GAIN_R * pgm_read_byte(&led_trim[i][0])) >> 8);
+        combined_trim[i][1] = (uint8_t)(((uint16_t)AARU87_GAIN_G * pgm_read_byte(&led_trim[i][1])) >> 8);
+        combined_trim[i][2] = (uint8_t)(((uint16_t)AARU87_GAIN_B * pgm_read_byte(&led_trim[i][2])) >> 8);
+    }
+    combined_trim_ready = true;
+}
+
 void is31fl3733_trim_color(int index, uint8_t *r, uint8_t *g, uint8_t *b) {
-    *r = trim_scale(*r, AARU87_GAIN_R);
-    *g = trim_scale(*g, AARU87_GAIN_G);
-    *b = trim_scale(*b, AARU87_GAIN_B);
-    if (index >= 0 && index < (int)ARRAY_SIZE(led_trim)) {
-        uint8_t tr = pgm_read_byte(&led_trim[index][0]);
-        uint8_t tg = pgm_read_byte(&led_trim[index][1]);
-        uint8_t tb = pgm_read_byte(&led_trim[index][2]);
-        *r = trim_scale(*r, tr);
-        *g = trim_scale(*g, tg);
-        *b = trim_scale(*b, tb);
+    if (!combined_trim_ready) build_combined_trim();
+    if (index >= 0 && index < (int)ARRAY_SIZE(combined_trim)) {
+        *r = trim_scale(*r, combined_trim[index][0]);
+        *g = trim_scale(*g, combined_trim[index][1]);
+        *b = trim_scale(*b, combined_trim[index][2]);
     }
 }
 

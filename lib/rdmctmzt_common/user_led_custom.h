@@ -16,8 +16,14 @@
  */
  
 #pragma once
-extern uint8_t Led_Colour_Tab[9][3];
-extern uint8_t Led_Wave_Pwm_Tab[128];
+#include <stdint.h>
+
+// Triangle wave 0, 4, ..., 248, 255, 255, 248, ..., 0 (was a 128-entry table, now computed)
+static inline uint8_t led_wave_pwm(uint8_t idx) {
+    if (idx < 63) return idx * 4;
+    if (idx < 65) return 255;
+    return (uint8_t)((127 - idx) * 4);
+}
 
 extern void rgb_matrix_driver_init(void);
 extern void User_Pwm_Deinit(void);

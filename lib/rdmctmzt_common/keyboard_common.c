@@ -110,6 +110,15 @@ void kb_switch_to_ble_channel(uint8_t channel, uint8_t spi_command, bool *key_st
 // LED Display Functions
 // ============================================================================
 
+// RF mode indicator color (was Led_Colour_Tab[9][3]: only red, green and blue were ever used)
+static inline void kb_set_rf_color(uint8_t led_index, uint8_t temp_colour) {
+    switch (temp_colour) {
+        case 3: rgb_matrix_set_color(led_index, 0, 255, 0); break;   // 2.4G: green
+        case 5: rgb_matrix_set_color(led_index, 0, 0, 255); break;   // BT: blue
+        default: rgb_matrix_set_color(led_index, 255, 0, 0); break;  // USB: red
+    }
+}
+
 void kb_led_rf_mode_show(void) {
     uint8_t Temp_Colour = 0, Led_Index = 0;
     if (Keyboard_Info.Key_Mode == QMK_BLE_MODE) {
@@ -130,7 +139,7 @@ void kb_led_rf_mode_show(void) {
 
     if (Keyboard_Status.System_Connect_Status == KB_MODE_CONNECT_PAIR) {
         if (Systick_Led_Count < 10) {
-            rgb_matrix_set_color(Led_Index, Led_Colour_Tab[Temp_Colour][0], Led_Colour_Tab[Temp_Colour][1], Led_Colour_Tab[Temp_Colour][2]);
+            kb_set_rf_color(Led_Index, Temp_Colour);
         } else {
             rgb_matrix_set_color(Led_Index, 0, 0, 0);
         }
@@ -140,7 +149,7 @@ void kb_led_rf_mode_show(void) {
         }
     } else if (Keyboard_Status.System_Connect_Status == KB_MODE_CONNECT_RETURN) {
         if (Systick_Led_Count < 25) {
-            rgb_matrix_set_color(Led_Index, Led_Colour_Tab[Temp_Colour][0], Led_Colour_Tab[Temp_Colour][1], Led_Colour_Tab[Temp_Colour][2]);
+            kb_set_rf_color(Led_Index, Temp_Colour);
         } else {
             rgb_matrix_set_color(Led_Index, 0, 0, 0);
         }
@@ -149,7 +158,7 @@ void kb_led_rf_mode_show(void) {
             Systick_Led_Count = 0;
         }
     } else {
-        rgb_matrix_set_color(Led_Index, Led_Colour_Tab[Temp_Colour][0], Led_Colour_Tab[Temp_Colour][1], Led_Colour_Tab[Temp_Colour][2]);
+        kb_set_rf_color(Led_Index, Temp_Colour);
 
         if (Systick_Led_Count >= 240) {
             Systick_Led_Count = 0;
@@ -162,9 +171,7 @@ void kb_led_rf_mode_show(void) {
 }
 
 void kb_led_power_low_show(void) {
-    for (uint8_t i = 0; i < RGB_MATRIX_LED_COUNT; i++) {
-        rgb_matrix_set_color(i, 0, 0, 0);
-    }
+    rgb_matrix_set_color_all(COLOR_OFF);
 
     if (Systick_Led_Count < 25) {
         rgb_matrix_set_color(LED_BATT_INDEX, U_PWM, 0x00, 0x00);
@@ -217,7 +224,7 @@ void kb_led_batt_number_show(void) {
 
         uint8_t wave_offset = User_Key_Batt_Count;
         for (uint8_t i = 0; i < BATTERY_LED_COUNT; i++) {
-            kb_set_led_color(Led_Batt_Index_Tab[i], 0, Led_Wave_Pwm_Tab[wave_offset], 0);
+            kb_set_led_color(Led_Batt_Index_Tab[i], 0, led_wave_pwm(wave_offset), 0);
             wave_offset = (wave_offset + 8) % 128;
         }
     } else if (es_stdby_pin_state == 2) {
@@ -475,10 +482,8 @@ bool kb_led_update(led_t led_state) {
         }
     }
 
-    // Force immediate LED update by triggering a refresh
-    // This ensures our changes take effect immediately
-    rgb_matrix_set_flags(LED_FLAG_ALL);
-
+    // Host LED state is transient. The normal RGB Matrix indicator pass will
+    // render it; do not persist it as a user RGB flags setting.
     return true;
 }
 

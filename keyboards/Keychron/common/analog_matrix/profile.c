@@ -100,6 +100,7 @@ extern uint8_t  profile_gobal_mode[PROFILE_COUNT];
 extern uint16_t default_profiles[PROFILE_COUNT][MATRIX_ROWS][MATRIX_COLS];
 
 static analog_matrix_profile_t  profile[PROFILE_COUNT];
+_Static_assert(sizeof(profile) == PROFILE_SIZE * PROFILE_COUNT, "Analog profile EEPROM layout mismatch");
 static uint8_t                  current_profile_index;
 static analog_matrix_profile_t *cur_prof       = &profile[0]; // current profile
 uint8_t                         prof_combo     = 0;
@@ -112,18 +113,18 @@ void profile_init(bool reset) {
         for (uint8_t i = 0; i < PROFILE_COUNT; i++)
             profile_reset(i);
     } else {
-        uint8_t *buf = (uint8_t *)malloc(EECONFIG_SIZE_ANALOG_MATRIX);
-        memset(buf, 0, EECONFIG_SIZE_ANALOG_MATRIX);
-
-        eeprom_read_block(buf, (void *)EECONFIG_BASE_ANALOG_MATRIX, EECONFIG_SIZE_ANALOG_MATRIX);
-
-        current_profile_index = buf[OFFSET_CURRENT_PROFILE];
+        // Read only the fields used here. The profile array has the same packed
+        // layout as the EEPROM records written by profile_save(). Clear the
+        // destinations first so a short read has the same zero-filled result as
+        // the old temporary-buffer implementation.
+        current_profile_index = 0;
+        eeprom_read_block(&current_profile_index, (void *)(EECONFIG_BASE_ANALOG_MATRIX + OFFSET_CURRENT_PROFILE), sizeof(current_profile_index));
         if (current_profile_index >= PROFILE_COUNT) current_profile_index = 0;
 
         cur_prof = &profile[current_profile_index];
 
-        // Load profile data
-        memcpy(profile, buf + OFFSET_PROFILES_START, PROFILE_SIZE * PROFILE_COUNT);
+        memset(profile, 0, sizeof(profile));
+        eeprom_read_block(profile, (void *)(EECONFIG_BASE_ANALOG_MATRIX + OFFSET_PROFILES_START), sizeof(profile));
 
         for (uint8_t i = 0; i < PROFILE_COUNT; i++) {
             if (profile[i].global.mode == 0) profile[i].global.mode = profile_gobal_mode[i]; // global mode can't be 0
@@ -133,8 +134,6 @@ void profile_init(bool reset) {
             if (profile[i].global.rpd_trig_sen == 0 || profile[i].global.rpd_trig_sen > 39) profile[i].global.rpd_trig_sen = DEFAULT_RAPID_TRIGGER_SENSITIVITY;
             if (profile[i].global.rpd_trig_sen_deact == 0 || profile[i].global.rpd_trig_sen > 39) profile[i].global.rpd_trig_sen_deact = profile[i].global.rpd_trig_sen;
         }
-
-        free(buf);
     }
 }
 

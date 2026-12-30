@@ -449,6 +449,13 @@ const USB_Descriptor_HIDReport_Datatype_t PROGMEM SharedReport[] = {
 };
 #endif
 
+#if defined(SHARED_EP_ENABLE) && defined(JOYSTICK_ENABLE) && defined(XINPUT_ENABLE)
+// Storage for the XInput variant of the shared HID report descriptor. Keeping
+// this buffer at the descriptor's compile-time size avoids runtime allocation.
+uint8_t SharedReportXInputBuffer[sizeof(SharedReport)];
+const uint16_t SharedReportSize = sizeof(SharedReport);
+#endif
+
 #ifdef RAW_ENABLE
 const USB_Descriptor_HIDReport_Datatype_t PROGMEM RawReport[] = {
     HID_RI_USAGE_PAGE(16, RAW_USAGE_PAGE), // Vendor Defined

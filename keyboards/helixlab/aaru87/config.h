@@ -3,6 +3,9 @@
 
 #pragma once
 
+/* Debounce: 3 ms of stable contact (QMK default is 5 ms) */
+#define DEBOUNCE 3
+
 #ifdef RGB_MATRIX_ENABLE
 // IS31FL3733 I2C addresses (ADDR1/ADDR2 strapping): 0x50 and 0x5C
 #    define IS31FL3733_I2C_ADDRESS_1 IS31FL3733_I2C_ADDRESS_GND_GND

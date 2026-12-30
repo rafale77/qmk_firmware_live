@@ -591,39 +591,38 @@ void analog_matrix_eeconfig_init(void) {
 
     profile_init(reset_profiles);
 
-    uint8_t *buf = (uint8_t *)malloc(EECONFIG_SIZE_ANALOG_MATRIX);
-    memset(buf, 0, EECONFIG_SIZE_ANALOG_MATRIX);
-
-    eeprom_read_block(buf, (void *)EECONFIG_BASE_ANALOG_MATRIX, EECONFIG_SIZE_ANALOG_MATRIX);
-
-    // Load curve points
-    point_t curve[CURVE_POINTS_COUNT];
-    memcpy(curve, buf + OFFSET_CURVE_PTS_START, CURVE_POINTS_COUNT * SIZE_OF_POINT_T);
+    // Read each EEPROM field directly into its destination. This avoids a
+    // multi-kilobyte heap temporary while preserving the stored layout.
+    point_t curve[CURVE_POINTS_COUNT] = {0};
+    eeprom_read_block(curve, (void *)(EECONFIG_BASE_ANALOG_MATRIX + OFFSET_CURVE_PTS_START), sizeof(curve));
     game_controller_curve_init(curve);
-    game_controller_mode_init(buf[OFFSET_GAME_CONTROLLER_MODE_START]);
 
-    // Load calibration data
-    calibrated = buf[OFFSET_CALIBRATION];
+    uint8_t controller_mode = 0;
+    eeprom_read_block(&controller_mode, (void *)(EECONFIG_BASE_ANALOG_MATRIX + OFFSET_GAME_CONTROLLER_MODE_START), sizeof(controller_mode));
+    game_controller_mode_init(controller_mode);
+
+    calibrated = 0;
+    eeprom_read_block(&calibrated, (void *)(EECONFIG_BASE_ANALOG_MATRIX + OFFSET_CALIBRATION), sizeof(calibrated));
     memset(calib_values, 0, sizeof(calib_values));
     memset(saved_calib_values, 0, sizeof(saved_calib_values));
 
     if (calibrated) {
-        memcpy(saved_calib_values, buf + OFFSET_CALIBRATED_DATA_START, sizeof(saved_calib_values));
+        eeprom_read_block(saved_calib_values, (void *)(EECONFIG_BASE_ANALOG_MATRIX + OFFSET_CALIBRATED_DATA_START), sizeof(saved_calib_values));
     } else {
-        uint32_t buf;
-        he_eeprom_read_block(&buf, 0, 4); // Magic number
+        uint32_t magic = 0;
+        he_eeprom_read_block(&magic, 0, 4); // Magic number
 
-        if (buf != VENDOR_ID) {
+        if (magic != VENDOR_ID) {
             he_eeprom_driver_erase();
-            buf = VENDOR_ID;
-            he_eeprom_write_block(&buf, 0, 4);
+            magic = VENDOR_ID;
+            he_eeprom_write_block(&magic, 0, 4);
             // cali_state = CALIB_ZERO_TRAVEL;
         } else {
-            he_eeprom_read_block(&calibrated, (void *)(EXTERNAL_EEPROM_OFFSET + OFFSET_CALIBRATION), 1);
+            he_eeprom_read_block(&calibrated, (void *)(EXTERNAL_EEPROM_OFFSET + OFFSET_CALIBRATION), sizeof(calibrated));
             if (calibrated) {
-                he_eeprom_read_block(saved_calib_values, (void *)(EXTERNAL_EEPROM_OFFSET + OFFSET_CALIBRATED_DATA_START), sizeof(calib_values));
+                he_eeprom_read_block(saved_calib_values, (void *)(EXTERNAL_EEPROM_OFFSET + OFFSET_CALIBRATED_DATA_START), sizeof(saved_calib_values));
                 // Save to emulated EEPROM
-                analog_matrix_eeprom_update(&calibrated, OFFSET_CALIBRATION, 1);
+                analog_matrix_eeprom_update(&calibrated, (void *)OFFSET_CALIBRATION, sizeof(calibrated));
                 analog_matrix_eeprom_update(saved_calib_values, (uint8_t *)OFFSET_CALIBRATED_DATA_START, sizeof(saved_calib_values));
             }
         }
@@ -651,8 +650,6 @@ void analog_matrix_eeconfig_init(void) {
 
     auto_calibration_init();
     cali_state = CALIB_ZERO_TRAVEL_POWER_ON;
-
-    free(buf);
 }
 
 void analog_matrix_init(void) {

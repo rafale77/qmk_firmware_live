@@ -16,13 +16,8 @@
  */
 #include "rdmctmzt_common.h"
 
-uint8_t Led_Colour_Tab[9][3] = {{255, 0, 0}, {255, 128, 0}, {255, 255, 0}, {0, 255, 0}, {0, 255, 255}, {0, 0, 255}, {128, 0, 255}, {255, 255, 255}};
-
-uint8_t Led_Wave_Pwm_Tab[128] = {
-    0,   4,   8,   12,  16,  20,  24,  28,  32,  36,  40,  44,  48,  52,  56,  60,  64,  68,  72,  76,  80,  84,  88,  92,  96,  100, 104, 108, 112, 116, 120, 124, 128, 132, 136, 140, 144, 148, 152, 156, 160, 164, 168, 172, 176, 180, 184, 188, 192, 196, 200, 204, 208, 212, 216, 220, 224, 228, 232, 236, 240, 244, 248, 255,
-
-    255, 248, 244, 240, 236, 232, 228, 224, 220, 216, 212, 208, 204, 200, 196, 192, 188, 184, 180, 176, 172, 168, 164, 160, 156, 152, 148, 144, 140, 136, 132, 128, 124, 120, 116, 112, 108, 104, 100, 96,  92,  88,  84,  80,  76,  72,  68,  64,  60,  56,  52,  48,  44,  40,  36,  32,  28,  24,  20,  16,  12,  8,   4,   0,
-};
+// Led_Wave_Pwm_Tab lives in user_led_custom.h as led_wave_pwm(); the old Led_Colour_Tab
+// went away with kb_led_rf_mode_show (only red/green/blue were ever used).
 
 #define ES_PWM_LED_SIZE (42)
 #define ES_PWM_LED_BYTE (24)
@@ -185,24 +180,37 @@ void rgb_matrix_driver_flush(void) {
     rgb_matrix_driver_flush_pwm_dma_start();
 }
 
-void rgb_matrix_driver_set_color(int index, uint8_t r, uint8_t g, uint8_t b) {
+// Scale one channel using a single 8.8 fixed-point reciprocal. Since value <=
+// max <= 255, the approximation is at most one LSB low; the correction makes
+// the result identical to value * cap / max while avoiding two more divisions.
+static inline uint8_t battery_scale_channel(uint8_t value, uint8_t cap, uint8_t max, uint16_t scale) {
+    uint32_t product = (uint32_t)value * cap;
+    uint32_t scaled  = ((uint32_t)value * scale) >> 8;
+    if ((scaled + 1) * max <= product) scaled++;
+    return (uint8_t)scaled;
+}
+
+static inline void battery_scale_color(uint8_t *r, uint8_t *g, uint8_t *b) {
+    if (!es_rgb_battery_cap) return;
+
+    uint8_t cap = es_rgb_battery_cap;
+    uint8_t m   = *r > *g ? *r : *g;
+    if (*b > m) m = *b;
+    if (m <= cap) return;
+
+    uint16_t scale = ((uint32_t)cap << 8) / m;
+    *r = battery_scale_channel(*r, cap, m, scale);
+    *g = battery_scale_channel(*g, cap, m, scale);
+    *b = battery_scale_channel(*b, cap, m, scale);
+}
+
+static void rgb_matrix_driver_set_color_raw(int index, uint8_t r, uint8_t g, uint8_t b) {
     uint8_t *buf;
 
     if (index == (RGB_MATRIX_LED_COUNT - 1)) {
         Led_Flash_Busy = false;
     } else if (index == 0) {
         Led_Flash_Busy = true;
-    }
-
-    // Battery brightness cap (es_battery_saver_task): scale bright pixels down
-    if (es_rgb_battery_cap) {
-        uint8_t m = r > g ? r : g;
-        if (b > m) m = b;
-        if (m > es_rgb_battery_cap) {
-            r = (uint16_t)r * es_rgb_battery_cap / m;
-            g = (uint16_t)g * es_rgb_battery_cap / m;
-            b = (uint16_t)b * es_rgb_battery_cap / m;
-        }
     }
 
     if (rgb_matrix_ws2812_array[index].r == r && rgb_matrix_ws2812_array[index].g == g && rgb_matrix_ws2812_array[index].b == b) {
@@ -240,9 +248,16 @@ void rgb_matrix_driver_set_color(int index, uint8_t r, uint8_t g, uint8_t b) {
     }
 }
 
+void rgb_matrix_driver_set_color(int index, uint8_t r, uint8_t g, uint8_t b) {
+    battery_scale_color(&r, &g, &b);
+    rgb_matrix_driver_set_color_raw(index, r, g, b);
+}
+
 void rgb_matrix_driver_set_color_all(uint8_t r, uint8_t g, uint8_t b) {
+    // All pixels share one color, so apply the battery cap only once.
+    battery_scale_color(&r, &g, &b);
     for (uint32_t i = 0; i < RGB_MATRIX_LED_COUNT; i++) {
-        rgb_matrix_driver_set_color(i, r, g, b);
+        rgb_matrix_driver_set_color_raw(i, r, g, b);
     }
 }
 

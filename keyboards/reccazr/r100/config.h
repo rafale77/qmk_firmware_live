@@ -18,6 +18,9 @@
 
 #pragma once
 
+/* Debounce time for sym_defer_pk (rules.mk): 3 ms instead of the 5 ms default */
+#define DEBOUNCE 3
+
 /* Ignore the 12 matrix positions that have no key: electrical noise there
  * restarted the idle timer while on the cable (no RGB timeout, no key typed). */
 #define MATRIX_MASKED

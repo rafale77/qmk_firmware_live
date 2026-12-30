@@ -115,13 +115,15 @@ const aw20216s_led_t PROGMEM g_aw20216s_leds[AW20216S_LED_COUNT] = {
 // Runs from ChibiOS boardInit(), i.e. BEFORE QMK's keyboard_setup() and so before the first access to the external flash
 // (the SPI EEPROM is initialised first thing in keyboard_setup()). The stock firmware powers the LED driver and the radio
 // before it touches the flash; the LED driver shares the SPI bus, and unpowered it can disturb the bus.
+static void board_init_output_high(pin_t pin) {
+    gpio_set_pin_output(pin);
+    gpio_write_pin_high(pin);
+}
+
 void board_init(void) {
-    gpio_set_pin_output(AW20216S_PW_EN_PIN);
-    gpio_set_pin_output(RADIO_ENABLE_PIN);
-    gpio_write_pin_high(AW20216S_PW_EN_PIN);
-    gpio_write_pin_high(RADIO_ENABLE_PIN);
-    gpio_set_pin_output(EXTERNAL_FLASH_SPI_SLAVE_SELECT_PIN); // flash deselected
-    gpio_write_pin_high(EXTERNAL_FLASH_SPI_SLAVE_SELECT_PIN);
+    board_init_output_high(AW20216S_PW_EN_PIN);
+    board_init_output_high(RADIO_ENABLE_PIN);
+    board_init_output_high(EXTERNAL_FLASH_SPI_SLAVE_SELECT_PIN); // flash deselected
 }
 
 // Host switching and pairing (physical_chords module): hold Num Lock, then hold
@@ -170,6 +172,11 @@ typedef struct {
 #define SLIDER_VIA_CHANNEL 12
 
 static slider_config_t slider_cfg = {SLIDER_BRIGHTNESS, SLIDER_DEFAULT_CC, SLIDER_DEFAULT_CHANNEL};
+
+// Clamp VIA / EEPROM values into the ranges the slider accepts.
+static uint8_t slider_clamp_mode(uint8_t v) { return v == SLIDER_MIDI_CC ? SLIDER_MIDI_CC : SLIDER_BRIGHTNESS; }
+static uint8_t slider_clamp_cc(uint8_t v) { return v & 0x7F; }
+static uint8_t slider_clamp_channel(uint8_t v) { return v < 1 ? 1 : (v > 16 ? 16 : v); }
 
 static bool slider_resync = true; // after boot or a function change: take the slider position without acting on it
 
@@ -255,6 +262,7 @@ void wireless_save_state(uint8_t host, uint8_t paired_mask) {
 // data = [ command_id, channel_id, value_id, value_data... ]
 #ifdef VIA_ENABLE
 void via_custom_value_command_kb(uint8_t *data, uint8_t length) {
+    if (length < 3) return; // need command, channel and value id
     if (data[1] == id_custom_channel) {
         if (data[0] == id_custom_save) numpad_eeprom_save(); // the slider settings go with Solid FX's save
         if (data[2] >= SLIDER_VIA_MODE && data[2] <= SLIDER_VIA_CHANNEL) {
@@ -262,16 +270,16 @@ void via_custom_value_command_kb(uint8_t *data, uint8_t length) {
             if (data[0] == id_custom_set_value) {
                 if (data[2] == SLIDER_VIA_MODE) {
 #    ifdef MIDI_ENABLE
-                    uint8_t m = v[0] == SLIDER_MIDI_CC ? SLIDER_MIDI_CC : SLIDER_BRIGHTNESS;
+                    uint8_t m = slider_clamp_mode(v[0]);
 #    else
                     uint8_t m = SLIDER_BRIGHTNESS;
 #    endif
                     if (m != slider_cfg.mode) slider_resync = true;
                     slider_cfg.mode = m;
                 } else if (data[2] == SLIDER_VIA_CC) {
-                    slider_cfg.cc = v[0] & 0x7F;
+                    slider_cfg.cc = slider_clamp_cc(v[0]);
                 } else {
-                    slider_cfg.channel = (v[0] < 1) ? 1 : (v[0] > 16 ? 16 : v[0]);
+                    slider_cfg.channel = slider_clamp_channel(v[0]);
                 }
                 return;
             }
@@ -342,9 +350,13 @@ void keyboard_pre_init_kb(void) {
         saved_paired = d.paired & 0x07;
     }
     if (d.slider_magic == SLIDER_DATA_MAGIC) {
-        slider_cfg.mode    = d.slider_mode == SLIDER_MIDI_CC ? SLIDER_MIDI_CC : SLIDER_BRIGHTNESS;
-        slider_cfg.cc      = d.slider_cc & 0x7F;
-        slider_cfg.channel = (d.slider_channel >= 1 && d.slider_channel <= 16) ? d.slider_channel : SLIDER_DEFAULT_CHANNEL;
+#    ifdef MIDI_ENABLE
+        slider_cfg.mode = slider_clamp_mode(d.slider_mode);
+#    else
+        slider_cfg.mode = SLIDER_BRIGHTNESS;
+#    endif
+        slider_cfg.cc      = slider_clamp_cc(d.slider_cc);
+        slider_cfg.channel = slider_clamp_channel(d.slider_channel);
     }
     wireless_restore(saved_host, saved_paired, host_valid);
 

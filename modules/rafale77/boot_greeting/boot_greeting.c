@@ -13,6 +13,7 @@ static bool     ramping;     // we still own the brightness (the user has not ch
 static uint8_t  saved_val;   // brightness to fade the normal effect up to
 static uint8_t  set_val;     // brightness we last set
 static uint32_t start;
+static uint16_t max_x;       // widest LED x (the rainbow sweep runs past it)
 
 static void set_brightness(uint8_t v) {
     set_val = v;
@@ -20,6 +21,9 @@ static void set_brightness(uint8_t v) {
 }
 
 void keyboard_post_init_boot_greeting(void) {
+    for (uint16_t i = 0; i < RGB_MATRIX_LED_COUNT; i++) {
+        if (g_led_config.point[i].x > max_x) max_x = g_led_config.point[i].x;
+    }
     was_enabled = rgb_matrix_is_enabled();
     if (!was_enabled) rgb_matrix_enable_noeeprom();
     saved_val = rgb_matrix_get_val();
@@ -52,7 +56,7 @@ bool rgb_matrix_indicators_advanced_boot_greeting(uint8_t led_min, uint8_t led_m
     uint32_t t = timer_elapsed32(start);
     if (t >= BOOT_GREETING_SHOW_MS) return true; // sweep done: the effect is fading in
     const int16_t w    = BOOT_GREETING_RAINBOW_WIDTH;
-    const int16_t lead = (int16_t)(((int32_t)(224 + w) * t) / BOOT_GREETING_SHOW_MS); // band's leading edge
+    const int16_t lead = (int16_t)(((int32_t)(max_x + w) * t) / BOOT_GREETING_SHOW_MS); // band's leading edge
     for (uint8_t i = led_min; i < led_max; i++) {
         int16_t d = lead - (int16_t)g_led_config.point[i].x; // how far the band has run past this LED
         if (d < 0 || d >= w) {

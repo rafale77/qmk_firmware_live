@@ -23,8 +23,6 @@ ASSERT_COMMUNITY_MODULES_MIN_API_VERSION(1, 1, 3);
         .flags      = (SOLID_FX_NEXUS_ROW_TINT) ? SOLID_FX_FLAG_NEXUS_ROW_TINT : 0, \
     }
 
-static const solid_fx_config_t solid_fx_defaults = SOLID_FX_DEFAULTS;
-
 solid_fx_config_t solid_fx = SOLID_FX_DEFAULTS;
 
 _Static_assert(sizeof(solid_fx_config_t) == (EECONFIG_MODULE_SOLID_FX_DATA_SIZE), "Solid FX datablock size mismatch");
@@ -32,7 +30,7 @@ _Static_assert(sizeof(solid_fx_config_t) == (EECONFIG_MODULE_SOLID_FX_DATA_SIZE)
 // Called by QMK when the module's saved block is blank or from an older layout
 // (first boot, EEPROM reset): store the compile-time defaults.
 void eeconfig_init_solid_fx_datablock(void) {
-    solid_fx = solid_fx_defaults;
+    solid_fx = (solid_fx_config_t)SOLID_FX_DEFAULTS;
     eeconfig_update_solid_fx_datablock(&solid_fx, 0, sizeof(solid_fx));
 }
 
@@ -58,8 +56,9 @@ static void solid_fx_heat(uint8_t row, uint8_t col) {
                 g_rgb_frame_buffer[r][c] = qadd8(g_rgb_frame_buffer[r][c], RGB_MATRIX_TYPING_HEATMAP_INCREASE_STEP);
                 continue;
             }
-            int16_t dx   = (int16_t)g_led_config.point[led].x - g_led_config.point[other].x;
-            int16_t dy   = (int16_t)g_led_config.point[led].y - g_led_config.point[other].y;
+            int16_t dx = (int16_t)g_led_config.point[led].x - g_led_config.point[other].x;
+            int16_t dy = (int16_t)g_led_config.point[led].y - g_led_config.point[other].y;
+            if (dx > RGB_MATRIX_TYPING_HEATMAP_SPREAD || dx < -RGB_MATRIX_TYPING_HEATMAP_SPREAD || dy > RGB_MATRIX_TYPING_HEATMAP_SPREAD || dy < -RGB_MATRIX_TYPING_HEATMAP_SPREAD) continue; // too far to warm up: skip the sqrt
             uint8_t dist = sqrt16(dx * dx + dy * dy);
             if (dist <= RGB_MATRIX_TYPING_HEATMAP_SPREAD) {
                 uint8_t amount = qsub8(RGB_MATRIX_TYPING_HEATMAP_SPREAD, dist);
@@ -89,42 +88,43 @@ bool pre_process_record_solid_fx(uint16_t keycode, keyrecord_t *record) {
 bool solid_fx_via_command(uint8_t *data, uint8_t length) {
 #ifdef VIA_ENABLE
     // data = [ command_id, channel_id, value_id, value_data... ]
-    if (data[1] != SOLID_FX_VIA_CHANNEL) return false;
-    uint8_t *v = &data[3];
+    if (length < 3 || data[1] != SOLID_FX_VIA_CHANNEL) return false;
     if (data[0] == id_custom_save) {
         solid_fx_save();
         return true;
     }
-    if (data[2] < 1 || data[2] > 5) return false; // 1 = color, 2 = brightness, 3 = fade, 4 = hue travel, 5 = Nexus row tint
-    if (data[0] == id_custom_set_value) {
-        if (data[2] == 1) {
-            solid_fx.hue = v[0];
-            solid_fx.sat = v[1];
-        } else if (data[2] == 2) {
-            solid_fx.val = v[0];
-        } else if (data[2] == 3) {
-            solid_fx.fade_pct = v[0] > 100 ? 100 : v[0];
-        } else if (data[2] == 4) {
-            solid_fx.hue_travel = v[0];
-        } else {
-            solid_fx.flags = v[0] ? (solid_fx.flags | SOLID_FX_FLAG_NEXUS_ROW_TINT) : (solid_fx.flags & ~SOLID_FX_FLAG_NEXUS_ROW_TINT);
-        }
-        return true;
-    }
-    if (data[0] == id_custom_get_value) {
-        if (data[2] == 1) {
-            v[0] = solid_fx.hue;
-            v[1] = solid_fx.sat;
-        } else if (data[2] == 2) {
-            v[0] = solid_fx.val;
-        } else if (data[2] == 3) {
-            v[0] = solid_fx.fade_pct;
-        } else if (data[2] == 4) {
-            v[0] = solid_fx.hue_travel;
-        } else {
-            v[0] = (solid_fx.flags & SOLID_FX_FLAG_NEXUS_ROW_TINT) ? 1 : 0;
-        }
-        return true;
+    if (data[0] != id_custom_set_value && data[0] != id_custom_get_value) return false;
+    if (length < 4 || (data[2] == 1 && length < 5)) return false; // color carries two bytes, the rest one
+    uint8_t *v = &data[3];
+    bool     set = data[0] == id_custom_set_value;
+    switch (data[2]) {
+        case 1: // color: hue, sat
+            if (set) {
+                solid_fx.hue = v[0];
+                solid_fx.sat = v[1];
+            } else {
+                v[0] = solid_fx.hue;
+                v[1] = solid_fx.sat;
+            }
+            return true;
+        case 2: // brightness
+            if (set) solid_fx.val = v[0]; else v[0] = solid_fx.val;
+            return true;
+        case 3: // fade %
+            if (set) solid_fx.fade_pct = v[0] > 100 ? 100 : v[0]; else v[0] = solid_fx.fade_pct;
+            return true;
+        case 4: // hue travel
+            if (set) solid_fx.hue_travel = v[0]; else v[0] = solid_fx.hue_travel;
+            return true;
+        case 5: // Nexus row tint
+            if (set) {
+                if (v[0]) solid_fx.flags |= SOLID_FX_FLAG_NEXUS_ROW_TINT;
+                else solid_fx.flags &= ~SOLID_FX_FLAG_NEXUS_ROW_TINT;
+            } else {
+                v[0] = (solid_fx.flags & SOLID_FX_FLAG_NEXUS_ROW_TINT) ? 1 : 0;
+            }
+            return true;
+        default: return false;
     }
 #endif
     return false;

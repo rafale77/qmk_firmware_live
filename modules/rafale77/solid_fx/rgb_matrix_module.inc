@@ -40,10 +40,10 @@ RGB_MATRIX_EFFECT(SOLID_FX_HEATMAP)
 #    include "solid_fx.h"
 
 // age: ticks since the animation reached this LED. 255 during the hold, ramps to 0 over the
-// last solid_fx.fade_pct percent of the lifetime, then 0.
-static inline uint8_t solid_fx_amount(uint32_t age) {
+// last solid_fx.fade_pct percent of the lifetime, then 0. fade_len is that last stretch,
+// computed once per frame by the runner.
+static inline uint8_t solid_fx_amount(uint32_t age, uint32_t fade_len) {
     if (age >= SOLID_FX_LENGTH) return 0;
-    uint32_t fade_len = ((uint32_t)SOLID_FX_LENGTH * solid_fx.fade_pct) / 100UL;
     if (fade_len == 0 || age < (uint32_t)SOLID_FX_LENGTH - fade_len) return 255;
     return (uint8_t)((((uint32_t)SOLID_FX_LENGTH - age) * 255UL) / fade_len);
 }
@@ -67,63 +67,77 @@ static inline rgb_t solid_fx_blend(uint8_t amount, hsv_t bg, uint8_t fx_h) {
 
 // Optional, set in a keyboard's config.h: scale horizontal distances (percent) for Wide, Cross and Nexus on
 // layouts whose key pitch differs in x and y. Not defined = no change.
-static inline void solid_fx_apply_x_scale(int16_t *dx, int16_t dy, uint8_t *dist) {
+// Takes the squared distance (see solid_fx_shape_f) so the sqrt only happens once, in the shape.
+static inline void solid_fx_apply_x_scale(int16_t *dx, int16_t dy, int32_t *dist2) {
 #    ifdef SOLID_FX_X_SCALE_PCT
-    *dx   = (int16_t)(((int32_t)*dx * SOLID_FX_X_SCALE_PCT) / 100);
-    *dist = sqrt16((uint16_t)((int32_t)*dx * *dx + (int32_t)dy * dy));
+    *dx    = (int16_t)(((int32_t)*dx * SOLID_FX_X_SCALE_PCT) / 100);
+    *dist2 = (int32_t)*dx * *dx + (int32_t)dy * dy;
 #    else
     (void)dx;
     (void)dy;
-    (void)dist;
+    (void)dist2;
 #    endif
 }
 
 // Shape of each effect: how far along its animation an LED is, for one key press.
 // Returns an age for solid_fx_amount(), or UINT32_MAX when the LED is outside the shape.
 // A shape may also add a hue offset for the LED (*tint, starts at 0).
-typedef uint32_t (*solid_fx_shape_f)(int16_t dx, int16_t dy, uint8_t dist, uint16_t tick, int8_t *tint);
+// dist2 is the squared distance from the hit: shapes reject far LEDs with a cheap comparison
+// and take the sqrt only when the hit can actually reach them (sqrt16 is the slow part).
+typedef uint32_t (*solid_fx_shape_f)(int16_t dx, int16_t dy, int32_t dist2, uint16_t tick, int8_t *tint);
 
 #    ifndef SOLID_FX_NO_SIMPLE
 // Simple: only the pressed keys themselves, each fading on its own (like Reactive Simple)
-static uint32_t solid_fx_shape_simple(int16_t dx, int16_t dy, uint8_t dist, uint16_t tick, int8_t *tint) {
-    if (dist != 0) return UINT32_MAX;
+static uint32_t solid_fx_shape_simple(int16_t dx, int16_t dy, int32_t dist2, uint16_t tick, int8_t *tint) {
+    (void)dx;
+    (void)dy;
+    (void)tint;
+    if (dist2 != 0) return UINT32_MAX;
     return tick;
 }
 #    endif
 
 #    if !defined(SOLID_FX_NO_SPLASH) || !defined(SOLID_FX_NO_MULTISPLASH)
-static uint32_t solid_fx_shape_splash(int16_t dx, int16_t dy, uint8_t dist, uint16_t tick, int8_t *tint) {
-    if (dist > SOLID_SPLASH_MAX_RADIUS) return UINT32_MAX;
-    uint16_t behind = tick - dist; // wraps to a huge value until the wave arrives
+static uint32_t solid_fx_shape_splash(int16_t dx, int16_t dy, int32_t dist2, uint16_t tick, int8_t *tint) {
+    (void)dx;
+    (void)dy;
+    (void)tint;
+    if (dist2 > (int32_t)SOLID_SPLASH_MAX_RADIUS * SOLID_SPLASH_MAX_RADIUS) return UINT32_MAX;
+    uint8_t  dist    = sqrt16((uint16_t)dist2);
+    uint16_t behind  = tick - dist; // wraps to a huge value until the wave arrives
     // Stretch the short ring lifetime onto the shared hold/fade curve
     return ((uint32_t)behind * SOLID_FX_LENGTH) / SOLID_SPLASH_RING_WIDTH;
 }
 #    endif
 
 #    if !defined(SOLID_FX_NO_WIDE) || !defined(SOLID_FX_NO_MULTIWIDE)
-static uint32_t solid_fx_shape_wide(int16_t dx, int16_t dy, uint8_t dist, uint16_t tick, int8_t *tint) {
-    solid_fx_apply_x_scale(&dx, dy, &dist);
-    return (uint32_t)tick + (uint32_t)dist * 5;
+static uint32_t solid_fx_shape_wide(int16_t dx, int16_t dy, int32_t dist2, uint16_t tick, int8_t *tint) {
+    (void)tint;
+    solid_fx_apply_x_scale(&dx, dy, &dist2);
+    return (uint32_t)tick + (uint32_t)sqrt16((uint16_t)dist2) * 5;
 }
 #    endif
 
 #    if !defined(SOLID_FX_NO_CROSS) || !defined(SOLID_FX_NO_MULTICROSS)
-static uint32_t solid_fx_shape_cross(int16_t dx, int16_t dy, uint8_t dist, uint16_t tick, int8_t *tint) {
-    solid_fx_apply_x_scale(&dx, dy, &dist);
+static uint32_t solid_fx_shape_cross(int16_t dx, int16_t dy, int32_t dist2, uint16_t tick, int8_t *tint) {
+    (void)tint;
+    solid_fx_apply_x_scale(&dx, dy, &dist2);
     int16_t adx = dx < 0 ? -dx : dx;
     int16_t ady = dy < 0 ? -dy : dy;
     adx         = adx * 16 > 255 ? 255 : adx * 16;
     ady         = ady * 16 > 255 ? 255 : ady * 16;
     // small distance from the hit row/column = the arms of the cross
-    return (uint32_t)tick + dist + (adx > ady ? ady : adx);
+    return (uint32_t)tick + sqrt16((uint16_t)dist2) + (adx > ady ? ady : adx);
 }
 #    endif
 
 #    if !defined(SOLID_FX_NO_NEXUS) || !defined(SOLID_FX_NO_MULTINEXUS)
-static uint32_t solid_fx_shape_nexus(int16_t dx, int16_t dy, uint8_t dist, uint16_t tick, int8_t *tint) {
-    solid_fx_apply_x_scale(&dx, dy, &dist);
-    if (dist > 72 || tick < dist) return UINT32_MAX;                       // limited reach, wave not here yet
-    if ((dx > 8 || dx < -8) && (dy > 8 || dy < -8)) return UINT32_MAX;     // only the cross-shaped arms
+static uint32_t solid_fx_shape_nexus(int16_t dx, int16_t dy, int32_t dist2, uint16_t tick, int8_t *tint) {
+    solid_fx_apply_x_scale(&dx, dy, &dist2);
+    if ((dx > 8 || dx < -8) && (dy > 8 || dy < -8)) return UINT32_MAX; // only the cross-shaped arms
+    if (dist2 > 72 * 72) return UINT32_MAX;                            // limited reach
+    uint8_t dist = sqrt16((uint16_t)dist2);
+    if (tick < dist) return UINT32_MAX;                                // wave not here yet
     if (solid_fx.flags & SOLID_FX_FLAG_NEXUS_ROW_TINT) *tint = (int8_t)(dy / 4); // like stock Nexus
     return (uint32_t)tick - dist;
 }
@@ -135,23 +149,24 @@ static bool solid_fx_runner(effect_params_t *params, solid_fx_shape_f shape, boo
 
     const hsv_t   bg_hsv = rgb_matrix_config.hsv; // background follows hue/sat/brightness keys
     const rgb_t   bg_rgb = rgb_matrix_hsv_to_rgb(bg_hsv);
-    const uint8_t speed  = qadd8(rgb_matrix_config.speed, 1);
-    const uint8_t count  = g_last_hit_tracker.count;
-    const uint8_t start  = multi ? 0 : qsub8(count, 1);
+    const uint8_t speed    = qadd8(rgb_matrix_config.speed, 1);
+    const uint8_t count    = g_last_hit_tracker.count;
+    const uint8_t start    = multi ? 0 : qsub8(count, 1);
+    const uint32_t fade_len = ((uint32_t)SOLID_FX_LENGTH * solid_fx.fade_pct) / 100UL;
 
     for (uint8_t i = led_min; i < led_max; i++) {
         RGB_MATRIX_TEST_LED_FLAGS();
         uint8_t amount = 0;
         uint8_t fx_h   = solid_fx.hue;
         for (uint8_t j = start; j < count; j++) {
-            int16_t  dx   = (int16_t)g_led_config.point[i].x - g_last_hit_tracker.x[j];
-            int16_t  dy   = (int16_t)g_led_config.point[i].y - g_last_hit_tracker.y[j];
-            uint8_t  dist = sqrt16(dx * dx + dy * dy);
-            uint16_t tick = scale16by8(g_last_hit_tracker.tick[j], speed);
-            int8_t   tint = 0;
-            uint32_t age  = shape(dx, dy, dist, tick, &tint);
+            int16_t  dx    = (int16_t)g_led_config.point[i].x - g_last_hit_tracker.x[j];
+            int16_t  dy    = (int16_t)g_led_config.point[i].y - g_last_hit_tracker.y[j];
+            int32_t  dist2 = (int32_t)dx * dx + (int32_t)dy * dy; // squared distance: the shape takes the sqrt only when close
+            uint16_t tick  = scale16by8(g_last_hit_tracker.tick[j], speed);
+            int8_t   tint  = 0;
+            uint32_t age   = shape(dx, dy, dist2, tick, &tint);
             if (age == UINT32_MAX) continue;
-            uint8_t a = solid_fx_amount(age);
+            uint8_t a = solid_fx_amount(age, fade_len);
             if (a > amount) {
                 amount = a;
                 // hue travel: the flash's hue moves along as it ages (255 = a full turn over its life)

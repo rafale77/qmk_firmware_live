@@ -12,6 +12,13 @@
 #include "wireless.h"
 #include "uart.h"
 #include "analog.h"
+#include <hal.h>
+
+// The GMMK radio is connected to UART1 (ChibiOS SD1). The board can override
+// this if the radio is moved to another serial driver.
+#ifndef RADIO_UART_DRIVER
+#    define RADIO_UART_DRIVER SD1
+#endif
 
 /* ---- timing ---- */
 #define RADIO_BAUD 115200
@@ -40,6 +47,7 @@
 /* ---- reliability ---- */
 #define ACK_TIMEOUT_MS 24       // the stock firmware waits about this long for the module's OK
 #define ACK_ATTEMPTS 4          // first send, then (filler + resend) three times
+#define RADIO_QUEUE_TIMEOUT_MS 100 // bounded wait for UART output-queue space
 #define RADIO_RESET_LOW_MS 1000 // PB14 low for 1 s resets the radio
 #define RADIO_SILENCE_MS 10000  // no line from the radio for this long = stuck
 #define RADIO_MAX_RESETS 5      // give up after this many resets without any reply
@@ -84,6 +92,8 @@ static bool         request_pending      = false;
 static uint8_t      request_host         = 1;
 static bool         request_pair         = false;
 static bool         request_force        = false; // explicit pairing: forget the "paired" flag first
+static bool         wake_in_progress     = false;
+static bool         wake_ready           = false;
 static uint8_t      sel_step             = 0;
 static bool         sel_pair             = false;
 static bool         sel_disconnect       = false;
@@ -123,6 +133,7 @@ static void debounce(debounced_t *d, bool raw) {
 }
 
 static bool     connected(void) { return conn_state == CONN_CONNECTED; }
+static uint8_t  slot_bit(uint8_t h) { return 1 << (h - 1); } // host slot 1..3 as a mask bit
 static uint16_t radio_boot_ms(void) { return usb_det.state ? RADIO_BOOT_MS : RADIO_BOOT_BATTERY_MS; }
 
 /* ---- radio replies ---- */
@@ -181,57 +192,227 @@ static void radio_flush_rx(void) {
     rx_n = 0;
 }
 
-/* ---- sending ---- */
-static void radio_send(const uint8_t *buf, uint16_t len) {
+static void radio_flush_uart(void) {
+    // sdStop() uses the same locked queue resets. Flushing both queues prevents
+    // bytes from a timed-out frame reaching the next radio session.
+    osalSysLock();
+    oqResetI(&RADIO_UART_DRIVER.oqueue);
+    iqResetI(&RADIO_UART_DRIVER.iqueue);
+    osalOsRescheduleS();
+    osalSysUnlock();
+    rx_n = 0;
+}
+
+/* ---- nonblocking radio transmission ---- */
+#define RADIO_MAX_FRAME_LEN 34
+
+typedef enum { RADIO_TX_IDLE, RADIO_TX_PRE_WAKE, RADIO_TX_WAKE, RADIO_TX_QUEUE, RADIO_TX_DRAIN, RADIO_TX_ACK } radio_tx_state_t;
+typedef enum { RADIO_CMD_NORMAL, RADIO_CMD_KEY, RADIO_CMD_WAKE, RADIO_CMD_SHUTDOWN } radio_cmd_kind_t;
+
+typedef struct {
+    uint16_t          len;
+    uint16_t          pre_wake_ms;
+    uint8_t           filler_len;
+    uint8_t           attempt;
+    uint8_t           reply_before;
+    bool              acked;
+    bool              retry_after_filler;
+    radio_cmd_kind_t  kind;
+} radio_active_command_t;
+
+static radio_active_command_t radio_active_command;
+static bool                   radio_active_valid = false;
+static radio_tx_state_t       radio_tx_state      = RADIO_TX_IDLE;
+static uint8_t                radio_command_buf[RADIO_MAX_FRAME_LEN];
+static uint8_t                radio_tx_buf[RADIO_MAX_FRAME_LEN];
+static uint16_t               radio_tx_len         = 0;
+static uint16_t               radio_tx_offset      = 0;
+static bool                   radio_tx_filler      = false;
+static uint32_t               radio_state_started_at = 0;
+static uint32_t               radio_drain_ms         = 0;
+static uint32_t               radio_ack_started_at   = 0;
+static uint16_t               radio_pending_wake_ms  = 0;
+
+static void radio_key_report_complete(bool success);
+static void radio_wake_complete(bool success);
+static void battery_shutdown_finish(void);
+
+static bool radio_busy(void) { return radio_active_valid; }
+
+static void radio_begin_frame(const uint8_t *data, uint16_t len, bool filler) {
+    if (data != radio_tx_buf) memcpy(radio_tx_buf, data, len);
+    radio_tx_len     = len;
+    radio_tx_offset  = 0;
+    radio_tx_filler  = filler;
     gpio_write_pin_high(RADIO_WAKE_PIN);
-    wait_us(100);
-    uart_transmit(buf, len);
-    wait_us((uint32_t)len * 100 + 300); // let the last byte leave the shifter
+    radio_tx_state       = RADIO_TX_WAKE;
+    radio_state_started_at = timer_read32();
+}
+
+static void radio_begin_command_frame(void) {
+    radio_begin_frame(radio_command_buf, radio_active_command.len, false);
+}
+
+// Zero bytes as long as the real frame, then CR LF: completes any half-received frame.
+static void radio_begin_filler_frame(void) {
+    uint8_t frame_len = radio_active_command.filler_len;
+    if (frame_len > 32) frame_len = 32;
+    memset(radio_tx_buf, 0, frame_len + 2);
+    radio_tx_buf[frame_len]     = '\r';
+    radio_tx_buf[frame_len + 1] = '\n';
+    radio_begin_frame(radio_tx_buf, frame_len + 2, true);
+}
+
+static void radio_complete_active(bool success) {
+    radio_cmd_kind_t kind  = radio_active_command.kind;
+    bool             acked = radio_active_command.acked;
+
+    radio_active_valid = false;
+    radio_tx_state       = RADIO_TX_IDLE;
+    radio_pending_wake_ms = 0;
     gpio_write_pin_low(RADIO_WAKE_PIN);
+
+    if (!success && acked) radio_stuck = true; // wireless_task will reset the radio
+
+    switch (kind) {
+        case RADIO_CMD_KEY: radio_key_report_complete(success); break;
+        case RADIO_CMD_WAKE: radio_wake_complete(success); break;
+        case RADIO_CMD_SHUTDOWN: battery_shutdown_finish(); break;
+        default: break;
+    }
+}
+
+static bool radio_start_command(const uint8_t *buf, uint16_t len, uint8_t filler_len, bool acked, radio_cmd_kind_t kind) {
+    if (!radio_ready || radio_off || resetting || radio_active_valid || len == 0 || len > RADIO_MAX_FRAME_LEN) return false;
+
+    memcpy(radio_command_buf, buf, len);
+    radio_active_command.len             = len;
+    radio_active_command.filler_len      = filler_len;
+    radio_active_command.attempt         = 0;
+    radio_active_command.reply_before    = reply_count;
+    radio_active_command.acked           = acked;
+    radio_active_command.retry_after_filler = false;
+    radio_active_command.kind            = kind;
+    radio_active_command.pre_wake_ms     = radio_pending_wake_ms;
+    radio_pending_wake_ms                = 0;
+    radio_active_valid                   = true;
+
+    if (radio_active_command.pre_wake_ms) {
+        gpio_write_pin_high(RADIO_WAKE_PIN);
+        radio_tx_state         = RADIO_TX_PRE_WAKE;
+        radio_state_started_at = timer_read32();
+    } else {
+        radio_begin_command_frame();
+    }
+    return true;
+}
+
+static bool radio_send(const uint8_t *buf, uint16_t len) {
+    return radio_start_command(buf, len, 0, false, RADIO_CMD_NORMAL);
 }
 #define RADIO_CMD(s) radio_send((const uint8_t *)(s), sizeof(s) - 1)
 
+static bool radio_send_acked_kind(const uint8_t *buf, uint16_t len, uint8_t filler_len, radio_cmd_kind_t kind) {
+    return radio_start_command(buf, len, filler_len, true, kind);
+}
+#define RADIO_CMD_ACKED(s) radio_send_acked_kind((const uint8_t *)(s), sizeof(s) - 1, 0, RADIO_CMD_NORMAL)
+
+// Defer the long wake pulse until the next command can actually be started.
 static void radio_wake_pulse(uint16_t ms) {
-    gpio_write_pin_high(RADIO_WAKE_PIN);
-    wait_ms(ms);
-    gpio_write_pin_low(RADIO_WAKE_PIN);
+    if (ms > radio_pending_wake_ms) radio_pending_wake_ms = ms;
 }
 
-// Zero bytes as long as the real frame, then CR LF: completes any half-received frame
-static void radio_send_filler(uint8_t frame_len) {
-    uint8_t buf[34] = {0};
-    if (frame_len > 32) frame_len = 32;
-    buf[frame_len]     = '\r';
-    buf[frame_len + 1] = '\n';
-    radio_send(buf, frame_len + 2);
-}
-
-static bool wait_reply(uint8_t before) {
-    uint32_t t = timer_read32();
-    while (timer_elapsed32(t) < ACK_TIMEOUT_MS) {
-        radio_poll();
-        if (reply_count != before) return true;
-    }
-    return false;
-}
-
-// Stop-and-wait like the stock firmware: any reply (OK or ERROR) counts as an answer
-static bool radio_send_acked(const uint8_t *buf, uint16_t len, uint8_t filler_len) {
-    if (!radio_ready || radio_off || resetting) return false;
+static void radio_task(void) {
+    if (!radio_ready) return;
     radio_poll();
-    for (uint8_t attempt = 0; attempt < ACK_ATTEMPTS; attempt++) {
-        if (attempt > 0 && filler_len) radio_send_filler(filler_len);
-        uint8_t before = reply_count;
-        radio_send(buf, len);
-        if (wait_reply(before)) return true;
-    }
+    if (!radio_active_valid) return;
+
+    switch (radio_tx_state) {
+        case RADIO_TX_PRE_WAKE:
+            if (timer_elapsed32(radio_state_started_at) < radio_active_command.pre_wake_ms) return;
+            gpio_write_pin_low(RADIO_WAKE_PIN);
+            radio_begin_command_frame();
+            return;
+
+        case RADIO_TX_WAKE:
+            // One millisecond is the timer granularity; it also gives the radio
+            // more than the original 100 us wake/settle interval.
+            if (timer_elapsed32(radio_state_started_at) < 1) return;
+            if (!radio_tx_filler) radio_active_command.reply_before = reply_count;
+            radio_tx_state = RADIO_TX_QUEUE;
+            return;
+
+        case RADIO_TX_QUEUE: {
+            if (timer_elapsed32(radio_state_started_at) >= RADIO_QUEUE_TIMEOUT_MS) {
+                radio_stuck = true;
+                radio_complete_active(false);
+                return;
+            }
+
+            uint16_t remaining = radio_tx_len - radio_tx_offset;
+            size_t   written   = sdAsynchronousWrite(&RADIO_UART_DRIVER, radio_tx_buf + radio_tx_offset, remaining);
+            radio_tx_offset += written;
+            if (radio_tx_offset < radio_tx_len) return;
+
+            // At 115200 baud, 100 us per byte is conservative. Keep the wake
+            // pin asserted until the queued frame has had time to leave the
+            // UART shifter, without blocking the keyboard main loop. QMK's
+            // timer is in milliseconds, so round the microsecond delay up.
+            radio_drain_ms         = ((uint32_t)radio_tx_len * 100 + 300 + 999) / 1000;
+            radio_state_started_at = timer_read32();
+            radio_tx_state         = RADIO_TX_DRAIN;
+            return;
+        }
+
+        case RADIO_TX_DRAIN:
+            if (timer_elapsed32(radio_state_started_at) < radio_drain_ms) return;
+            gpio_write_pin_low(RADIO_WAKE_PIN);
+
+            if (radio_tx_filler) {
+                if (radio_active_command.retry_after_filler) {
+                    radio_active_command.retry_after_filler = false;
+                    radio_begin_command_frame();
+                } else {
+                    radio_complete_active(true);
+                }
+                return;
+            }
+
+            if (!radio_active_command.acked || reply_count != radio_active_command.reply_before) {
+                radio_complete_active(true);
+                return;
+            }
+            radio_ack_started_at = timer_read32();
+            radio_tx_state       = RADIO_TX_ACK;
+            return;
+
+        case RADIO_TX_ACK:
+            // Any OK or ERROR reply counts as an answer, as in the stock driver.
+            if (reply_count != radio_active_command.reply_before) {
+                radio_complete_active(true);
+                return;
+            }
+            if (timer_elapsed32(radio_ack_started_at) < ACK_TIMEOUT_MS) return;
+
+            if (radio_active_command.attempt + 1 < ACK_ATTEMPTS) {
+                radio_active_command.attempt++;
+                if (radio_active_command.filler_len) {
+                    radio_active_command.retry_after_filler = true;
+                    radio_begin_filler_frame();
+                } else {
+                    radio_begin_command_frame();
+                }
+            } else {
 #ifdef WIRELESS_DEBUG
-    dbg_cmd("no reply to", buf, len);
+                dbg_cmd("no reply to", radio_command_buf, radio_active_command.len);
 #endif
-    radio_stuck = true; // wireless_task will reset the radio
-    return false;
+                radio_complete_active(false);
+            }
+            return;
+
+        case RADIO_TX_IDLE: break;
+    }
 }
-#define RADIO_CMD_ACKED(s) radio_send_acked((const uint8_t *)(s), sizeof(s) - 1, 0)
 
 /* ---- key report queue: keys typed while a host is being reached are delivered afterwards ---- */
 typedef struct {
@@ -240,9 +421,10 @@ typedef struct {
     uint32_t t;
 } keyq_t;
 static keyq_t  keyq[KEYQ_SIZE];
-static uint8_t keyq_head  = 0;
-static uint8_t keyq_count = 0;
-static bool    last_empty = true; // the host currently sees no keys pressed
+static uint8_t keyq_head     = 0;
+static uint8_t keyq_count    = 0;
+static bool    keyq_active   = false;
+static bool    last_empty    = true; // the host currently sees no keys pressed
 
 static bool report_empty(const report_keyboard_t *r) {
     if (r->mods) return false;
@@ -270,33 +452,80 @@ static void keyq_push(const report_keyboard_t *r) {
     keyq_count++;
 }
 
-static void send_frame(uint8_t mods, const uint8_t *keys) {
-    uint8_t buf[17] = {'A', 'T', '+', 'H', 'I', 'D', '=', 0x01};
-    buf[8]          = mods; // payload: modifiers, then six keycodes
-    last_empty      = (mods == 0);
-    for (uint8_t i = 0; i < 6; i++) {
-        buf[9 + i] = keys[i];
-        if (keys[i]) last_empty = false;
+static void radio_key_report_complete(bool success) {
+    keyq_active = false;
+    if (!success) {
+        // Do not leave the host with a pressed key after a failed report. Queue
+        // an empty release for delivery after the radio reconnects.
+        keyq_clear();
+        last_empty = false;
+        report_keyboard_t empty = {0};
+        keyq_push(&empty);
     }
-    buf[15] = '\r';
-    buf[16] = '\n';
-    radio_send_acked(buf, sizeof(buf), sizeof(buf)); // a report is a full state, so resending is safe
 }
 
 static void keyq_flush(void) {
-    static const uint8_t none[6] = {0};
-    if (!connected() || !keyq_count) return;
+    if (!connected() || keyq_active || radio_busy() || !keyq_count) return;
     if (timer_elapsed32(online_t0) < quiet_ms) return; // the host is still settling
-    if (timer_elapsed32(keyq[keyq_head].t) > KEYQ_MAX_AGE_MS) { // too old: typing it now would surprise the user
+
+    if (timer_elapsed32(keyq[keyq_head].t) > KEYQ_MAX_AGE_MS) {
+        // Too old to deliver as typed input. Replace it with an empty release,
+        // which goes through the same acknowledged queue as a normal report.
         keyq_clear();
-        send_frame(0, none); // make sure nothing is left pressed
-        return;
+        last_empty = false;
+        report_keyboard_t empty = {0};
+        keyq_push(&empty);
     }
-    while (keyq_count && connected()) {
-        keyq_t e  = keyq[keyq_head];
+
+    keyq_t  e   = keyq[keyq_head];
+    uint8_t buf[17] = {'A', 'T', '+', 'H', 'I', 'D', '=', 0x01};
+    buf[8] = e.mods; // payload: modifiers, then six keycodes
+    for (uint8_t i = 0; i < 6; i++) buf[9 + i] = e.keys[i];
+    buf[15] = '\r';
+    buf[16] = '\n';
+
+    // A report is a full state, so resending it is safe. Remove it from the
+    // queue only after the asynchronous command has been accepted.
+    if (radio_send_acked_kind(buf, sizeof(buf), sizeof(buf), RADIO_CMD_KEY)) {
         keyq_head = (keyq_head + 1) % KEYQ_SIZE;
         keyq_count--;
-        send_frame(e.mods, e.keys);
+        keyq_active = true;
+        last_empty  = (e.mods == 0);
+        for (uint8_t i = 0; i < 6; i++) {
+            if (e.keys[i]) last_empty = false;
+        }
+    }
+}
+
+/* ---- consumer reports ---- */
+#define CONSUMER_Q_SIZE 4
+static uint16_t consumer_q[CONSUMER_Q_SIZE];
+static uint8_t  consumer_q_head  = 0;
+static uint8_t  consumer_q_count = 0;
+
+static void consumer_q_clear(void) {
+    consumer_q_head = consumer_q_count = 0;
+}
+
+static void consumer_q_push(uint16_t usage) {
+    if (consumer_q_count == CONSUMER_Q_SIZE) {
+        consumer_q_head = (consumer_q_head + 1) % CONSUMER_Q_SIZE;
+        consumer_q_count--;
+    }
+    consumer_q[(consumer_q_head + consumer_q_count) % CONSUMER_Q_SIZE] = usage;
+    consumer_q_count++;
+}
+
+static void consumer_task(void) {
+    if (!connected() || radio_busy() || !consumer_q_count) return;
+
+    uint16_t usage = consumer_q[consumer_q_head];
+    uint8_t buf[17] = {'A', 'T', '+', 'H', 'I', 'D', '=', 0x02, 0, 0, 0, 0, 0, 0, 0, '\r', '\n'};
+    buf[8] = usage & 0xFF;
+    buf[9] = usage >> 8;
+    if (radio_send(buf, sizeof(buf))) {
+        consumer_q_head = (consumer_q_head + 1) % CONSUMER_Q_SIZE;
+        consumer_q_count--;
     }
 }
 
@@ -305,18 +534,14 @@ static uint8_t bt_keyboard_leds(void) { return host_leds; }
 
 static void bt_send_keyboard(report_keyboard_t *report) {
     if (!radio_ready) return;
+    // Never transmit from the key-report callback. wireless_task() drains this
+    // queue through the nonblocking transmitter.
     keyq_push(report);
-    keyq_flush(); // sends now if connected, otherwise it waits in the queue
 }
 
 static void bt_send_extra(report_extra_t *report) {
     if (!radio_ready || !connected() || report->report_id != REPORT_ID_CONSUMER) return;
-    uint8_t buf[17] = {'A', 'T', '+', 'H', 'I', 'D', '=', 0x02};
-    buf[8]          = report->usage & 0xFF; // little-endian
-    buf[9]          = report->usage >> 8;
-    buf[15]         = '\r';
-    buf[16]         = '\n';
-    radio_send(buf, sizeof(buf)); // the stock firmware does not wait for an OK here
+    consumer_q_push(report->usage);
 }
 
 static void bt_send_nkro(report_nkro_t *report) { (void)report; } // 6KRO only on this path
@@ -334,8 +559,11 @@ static bool bt_wanted(void) {
 static void transport_task(void) {
     bool want_bt = bt_wanted();
     if (want_bt == bt_active) return;
+    // Do not switch transports while a radio frame is still in flight.
+    if (radio_busy()) return;
     bt_active = want_bt;
     clear_keyboard(); // release anything held on the old path
+    consumer_q_clear();
     if (!want_bt) keyq_clear();
     // The Bluetooth path carries 6KRO reports only: switch NKRO off while it is in use and give it back on USB.
     // keymap_config is changed in RAM only, so the NKRO setting stored in EEPROM is not touched.
@@ -353,8 +581,13 @@ static void transport_task(void) {
 
 /* ---- radio reset: PB14 low for 1 s, then high ---- */
 static void radio_reset_begin(void) {
+    if (radio_busy()) return; // let the current frame finish before resetting the radio
+    radio_pending_wake_ms = 0;
+    wake_in_progress      = false;
+    wake_ready            = false;
     wl_dbg("radio reset %u (battery %u%%)\n", (unsigned)(resets + 1), (unsigned)battery_pct);
     gpio_write_pin_low(RADIO_ENABLE_PIN);
+    if (radio_ready) radio_flush_uart();
     conn_state = CONN_UNKNOWN;
     if (++resets > RADIO_MAX_RESETS) { // nothing answers: stop until a key is pressed
         radio_gave_up = true;
@@ -385,15 +618,15 @@ static void start_flash(flash_t kind, uint8_t slot) {
 // A slot needs pairing when it is known not to be paired. With nothing saved (first start, or the EEPROM was wiped by
 // a flash) the radio module may still hold the host, so reconnecting is tried first.
 static bool needs_pairing(uint8_t h) {
-    uint8_t bit = 1 << (h - 1);
+    uint8_t bit = slot_bit(h);
     return !(paired_mask & bit) && !(unknown_mask & bit);
 }
 
 __attribute__((weak)) void wireless_save_state(uint8_t host, uint8_t paired_mask) {}
 
 static void mark_paired(void) {
-    unknown_mask &= ~(1 << (host - 1));
-    uint8_t m = paired_mask | (1 << (host - 1));
+    unknown_mask &= ~slot_bit(host);
+    uint8_t m = paired_mask | slot_bit(host);
     if (m != paired_mask) {
         paired_mask = m;
         wireless_save_state(host, paired_mask);
@@ -409,12 +642,15 @@ static void request(uint8_t h, bool pair, bool force) {
 
 static void begin_request(void) {
     host = request_host;
-    if (request_pair && request_force) paired_mask &= ~(1 << (host - 1)); // set again only when a connection is made
+    if (request_pair && request_force) paired_mask &= ~slot_bit(host); // set again only when a connection is made
     request_force   = false;
     sel_pair        = request_pair;
     sel_disconnect  = connected();
     request_pending = false;
-    sel_step        = 0;
+    wake_in_progress      = false;
+    wake_ready            = false;
+    radio_pending_wake_ms = 0;
+    sel_step              = 0;
     sel_wait_ms     = 0;
     mode            = MODE_SELECT;
     mode_t0         = timer_read32();
@@ -427,16 +663,22 @@ static void begin_request(void) {
 
 static void go_sleep(void) {
     wl_dbg("deep sleep\n");
-    RADIO_CMD("AT+DEEPSLEEP\r\n");
+    if (!RADIO_CMD("AT+DEEPSLEEP\r\n")) return; // transmitter busy; retry next pass
     mode       = MODE_SLEEPING;
     conn_state = CONN_UNKNOWN;
     start_flash(FLASH_RED, host); // gave up, going to sleep
 }
 
+static void radio_wake_complete(bool success) {
+    wake_in_progress = false;
+    if (success) wake_ready = true;
+}
+
 static bool wake_radio(void) {
-    radio_wake_pulse(20);                         // longer wake pulse before the first command
-    if (!RADIO_CMD_ACKED("AT\r\n")) return false; // radio_stuck is set: the reset path restarts it
-    last_rx = timer_read32();
+    if (wake_in_progress) return true;
+    radio_wake_pulse(20); // longer wake pulse before the first command
+    if (!radio_send_acked_kind((const uint8_t *)"AT\r\n", 4, 0, RADIO_CMD_WAKE)) return false;
+    wake_in_progress = true;
     return true;
 }
 
@@ -451,7 +693,7 @@ static void select_task(void) {
             if (sel_disconnect) {
                 evt8_before = evt8_count;
                 wl_dbg("+%lu: AT+DISCONN\n", (unsigned long)timer_elapsed32(req_t0));
-                RADIO_CMD_ACKED("AT+DISCONN\r\n");
+                if (!RADIO_CMD_ACKED("AT+DISCONN\r\n")) break; // transmitter busy; retry case 0
                 sel_t0   = timer_read32();
                 sel_step = 1;
                 break;
@@ -472,8 +714,8 @@ static void select_task(void) {
         case 2: { // select the slot, then only listen: the module restarts its Bluetooth side
             uint8_t buf[] = {'A', 'T', '+', 'K', 'E', 'Y', 'B', 'O', 'A', 'R', 'D', '=', (uint8_t)('0' + host), '\r', '\n'};
             wl_dbg("+%lu: AT+KEYBOARD=%u\n", (unsigned long)timer_elapsed32(req_t0), (unsigned)host);
-            radio_send(buf, sizeof(buf));
             reply_before = reply_count;
+            if (!radio_send(buf, sizeof(buf))) break; // transmitter busy; retry case 2
             sel_t0       = timer_read32();
             ping_stage   = 0;
             sel_step     = 3;
@@ -491,22 +733,22 @@ static void select_task(void) {
                     radio_stuck = true;
                 } else if (ping_stage == 0 && e >= SLOT_REPLY_TIMEOUT_MS) {
                     radio_wake_pulse(20);
-                    RADIO_CMD("AT\r\n");
-                    ping_stage = 1;
+                    if (RADIO_CMD("AT\r\n")) ping_stage = 1;
                 } else if (ping_stage == 1 && e >= SLOT_REPLY_TIMEOUT_MS + 750) {
-                    RADIO_CMD("AT\r\n");
-                    ping_stage = 2;
+                    if (RADIO_CMD("AT\r\n")) ping_stage = 2;
                 }
             }
             break;
         case 4:
+            if (radio_busy()) break; // do not discard replies for the active command
+            radio_pending_wake_ms = 0; // a failed ping must not leak its wake delay into this command
             radio_flush_rx(); // drop stale lines (an old "Connected" would mark this host as paired)
             conn_state = CONN_UNKNOWN;
             if (sel_pair) {
-                RADIO_CMD_ACKED("AT+DISCOVER\r\n");
+                if (!RADIO_CMD_ACKED("AT+DISCOVER\r\n")) break; // transmitter busy; retry case 4
                 mode = MODE_PAIRING;
             } else {
-                RADIO_CMD_ACKED("AT+CONN\r\n");
+                if (!RADIO_CMD_ACKED("AT+CONN\r\n")) break; // transmitter busy; retry case 4
                 mode = MODE_CONNECTING;
             }
             mode_t0 = timer_read32();
@@ -587,23 +829,32 @@ void wireless_task(void) {
         t_poll = t_batt = timer_read32();
         return;
     }
-    radio_poll();
+    radio_task();
 
     if (connected() && !was_conn) { // just connected: stay quiet while the host settles
         online_t0 = timer_read32();
         quiet_ms  = (mode == MODE_PAIRING) ? POST_PAIR_QUIET_MS : POST_CONNECT_QUIET_MS;
     }
+    if (!connected() && was_conn) consumer_q_clear(); // do not deliver stale consumer events after reconnect
     was_conn   = connected();
     bool quiet = connected() && timer_elapsed32(online_t0) < quiet_ms;
     if (quiet) last_rx = timer_read32(); // silent on purpose: no answer is expected, so the watchdog must not fire
 
-    if (radio_stuck || (mode != MODE_SLEEPING && timer_elapsed32(last_rx) >= RADIO_SILENCE_MS)) {
+    if ((radio_stuck || (mode != MODE_SLEEPING && timer_elapsed32(last_rx) >= RADIO_SILENCE_MS)) && !radio_busy()) {
         radio_reset_begin();
         return;
     }
 
-    if (request_pending && mode != MODE_SELECT) {
-        if (mode != MODE_SLEEPING || wake_radio()) begin_request();
+    if (request_pending && mode != MODE_SELECT && !radio_busy()) {
+        if (mode != MODE_SLEEPING) {
+            begin_request();
+        } else if (wake_ready) {
+            wake_ready = false;
+            last_rx    = timer_read32();
+            begin_request();
+        } else if (!wake_in_progress) {
+            wake_radio(); // completion begins the request on a later pass
+        }
     }
 
     switch (mode) {
@@ -619,9 +870,9 @@ void wireless_task(void) {
                 start_flash(FLASH_GREEN, host);
                 mark_paired();
                 wl_dbg("host %u connected\n", (unsigned)host);
-            } else if (mode == MODE_CONNECTING && (unknown_mask & (1 << (host - 1))) && timer_elapsed32(mode_t0) >= CONNECT_FIRST_MS && !request_pending) {
+            } else if (mode == MODE_CONNECTING && (unknown_mask & slot_bit(host)) && timer_elapsed32(mode_t0) >= CONNECT_FIRST_MS && !request_pending) {
                 // nobody answered: this slot was not paired after all, so start pairing it
-                unknown_mask &= ~(1 << (host - 1));
+                unknown_mask &= ~slot_bit(host);
                 wl_dbg("host %u: no reconnect, pairing\n", (unsigned)host);
                 request(host, true, false);
             } else if (timer_elapsed32(mode_t0) >= CONNECT_WINDOW_MS) {
@@ -632,9 +883,10 @@ void wireless_task(void) {
             if (connected()) {
                 lost_t0 = timer_read32();
             } else if (timer_elapsed32(lost_t0) >= LOST_HOST_MS) { // host gone: try to get it back
-                RADIO_CMD_ACKED("AT+CONN\r\n");
-                mode    = MODE_CONNECTING;
-                mode_t0 = timer_read32();
+                if (RADIO_CMD_ACKED("AT+CONN\r\n")) {
+                    mode    = MODE_CONNECTING;
+                    mode_t0 = timer_read32();
+                }
             }
             break;
         case MODE_SLEEPING: break;
@@ -642,19 +894,25 @@ void wireless_task(void) {
 
     bool polling = !quiet && (mode == MODE_CONNECTING || mode == MODE_PAIRING || mode == MODE_ONLINE);
     if (polling && timer_elapsed32(t_poll) >= RADIO_POLL_MS) {
-        t_poll = timer_read32();
-        if (led_phase && connected()) RADIO_CMD("AT+LEDPAGE?\r\n"); // host lock-LED state
-        else RADIO_CMD("AT+CONN?\r\n");
-        led_phase = !led_phase;
+        bool sent;
+        if (led_phase && connected()) {
+            sent = RADIO_CMD("AT+LEDPAGE?\r\n"); // host lock-LED state
+        } else {
+            sent = RADIO_CMD("AT+CONN?\r\n");
+        }
+        if (sent) {
+            t_poll    = timer_read32();
+            led_phase = !led_phase;
+        }
     } else if (!quiet && mode == MODE_ONLINE && connected() && timer_elapsed32(t_batt) >= RADIO_BATTERY_MS) {
-        t_batt    = timer_read32();
         uint8_t b = battery_pct;
         if (b == 10 || b == 13 || b == 63) b++; // keep raw LF, CR and '?' out of the command
         uint8_t buf[14] = {'A', 'T', '+', 'B', 'A', 'T', 'T', 'E', 'R', 'Y', '=', 0, '\r', '\n'};
-        buf[11]         = b;
-        radio_send(buf, sizeof(buf)); // fire-and-forget, as in the stock firmware
+        buf[11] = b;
+        if (radio_send(buf, sizeof(buf))) t_batt = timer_read32(); // fire-and-forget
     }
 
+    consumer_task();
     keyq_flush(); // deliver keys that were typed while the host was being reached
     transport_task();
 }
@@ -726,14 +984,33 @@ static void apply_lights_off(bool off) {
 }
 
 // Critical battery: radio and LED driver off for good; battery_task waits for the charger
-static void battery_shutdown(void) {
-    if (radio_ready && !resetting) RADIO_CMD("AT+DEEPSLEEP\r\n");
+static bool shutdown_pending = false;
+
+static void battery_shutdown_finish(void) {
+    if (radio_ready) radio_flush_uart();
     gpio_write_pin_low(RADIO_ENABLE_PIN);
     gpio_write_pin_low(AW20216S_PW_EN_PIN);
     radio_off       = true;
     conn_state      = CONN_UNKNOWN;
     shutdown_active = true;
+    shutdown_pending = false;
     transport_task();
+}
+
+static void battery_shutdown(void) {
+    if (shutdown_active) return;
+
+    if (radio_ready && !resetting) {
+        if (radio_busy()) {
+            if (radio_active_command.kind != RADIO_CMD_SHUTDOWN) shutdown_pending = true;
+            return;
+        }
+
+        uint8_t buf[] = "AT+DEEPSLEEP\r\n";
+        if (radio_start_command(buf, sizeof(buf) - 1, 0, false, RADIO_CMD_SHUTDOWN)) return;
+    }
+
+    battery_shutdown_finish();
 }
 
 bool battery_warning_blink(void) {
@@ -747,6 +1024,13 @@ static void battery_task(void) {
 
     if (shutdown_active) { // wake only when the charger or USB shows up
         if (charge_pin_active() || usb_det.state) soft_reset_keyboard();
+        return;
+    }
+
+    if (shutdown_pending) {
+        if (radio_busy()) return;
+        shutdown_pending = false;
+        battery_shutdown();
         return;
     }
 

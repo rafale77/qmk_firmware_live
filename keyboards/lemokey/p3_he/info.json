@@ -12,7 +12,7 @@
     "features": {
         "bootmagic": true,
         "extrakey": true,
-        "mousekey": true,
+        "mousekey": false,
         "grave_esc": false,
         "space_cadet": false,
         "nkro": true,

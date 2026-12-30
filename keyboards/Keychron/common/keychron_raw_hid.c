@@ -99,15 +99,20 @@ void send_analog_matrix(uint8_t *data, uint8_t length) {
 }
 #    endif
 
+static inline uint8_t hex_digit(uint16_t value) {
+    value &= 0xF;
+    return value < 10 ? '0' + value : 'A' + value - 10;
+}
+
 void get_firmware_version(uint8_t *data) {
     uint8_t i = 0;
     data[i++] = 'v';
-    if ((DEVICE_VER & 0xF000) != 0) itoa((DEVICE_VER >> 12), (char *)&data[i++], 16);
-    itoa((DEVICE_VER >> 8) & 0xF, (char *)&data[i++], 16);
+    if ((DEVICE_VER & 0xF000) != 0) data[i++] = hex_digit(DEVICE_VER >> 12);
+    data[i++] = hex_digit(DEVICE_VER >> 8);
     data[i++] = '.';
-    itoa((DEVICE_VER >> 4) & 0xF, (char *)&data[i++], 16);
+    data[i++] = hex_digit(DEVICE_VER >> 4);
     data[i++] = '.';
-    itoa(DEVICE_VER & 0xF, (char *)&data[i++], 16);
+    data[i++] = hex_digit(DEVICE_VER);
     data[i++] = ' ';
     memcpy(&data[i], QMK_BUILDDATE, sizeof(QMK_BUILDDATE));
     i += sizeof(QMK_BUILDDATE);
